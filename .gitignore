@@ -1,0 +1,6 @@
+token.txt
+tasks.json
+venv/
+libs/
+__pycache__/
+*.zip

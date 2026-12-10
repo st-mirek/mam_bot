@@ -1,0 +1,111 @@
+
+pridat:
+moznost zalozit ukol do predu a on se pak posle/spusti az v nastaveny cas
+
+NAVOD KE SPUSTENI A PROVOZU DISCORD BOTA (mam_bot.py)
+========================================================================
+
+1. POZADOVANE SOUBORY VE SLOZCE S BOTEM
+------------------------------------------------------------------------
+Ve slozce se skriptem (napr. ~/Documents/discord_bot nebo ~/mam-bot)
+mejte pripravene tyto soubory:
+
+- mam_bot.py        hlavni zdrojovy kod bota
+- token.txt         textovy soubor s tokenem bota na jednom radku
+                    (pokud nepouzivate promennou prostredi DISCORD_TOKEN)
+- requirements.txt  soubor s jedinym radkem: discord.py
+- tasks.json        uloziste aktivnich a ukoncenych ukolu
+                    (vytvori a spravuje si ho bot sam)
+
+
+2. LOKALNI SPUSTENI NA UBUNTU (TESTOVANI A VYVOJ)
+------------------------------------------------------------------------
+Prvni spusteni (vytvoreni virtualniho prostredi a instalace knihovny):
+  cd ~/Documents/discord_bot
+  python3 -m venv venv
+  source venv/bin/activate
+  pip install -U discord.py
+  python mam_bot.py
+
+Kazde dalsi spusteni:
+  cd ~/Documents/discord_bot
+  source venv/bin/activate
+  python mam_bot.py
+
+Zastaveni a restart:
+- Zastaveni bota: v terminalu stisknete Ctrl + C
+- Restart po uprave kodu: zastavte bota (Ctrl + C) a znovu spustte
+  prikaz python mam_bot.py
+
+
+3. NEPRETRZITY BEH 24/7 NA LINUXOVEM SERVERU (SYSTEMD)
+------------------------------------------------------------------------
+Pro ostry provoz na serveru se bot nastavi jako systemova sluzba na
+pozadi, ktera bezi i po odpojeni ze SSH a sama se spusti po restartu
+stroje.
+
+A) Priprava slozky, tokenu a virtualniho prostredi:
+  mkdir -p ~/mam-bot && cd ~/mam-bot
+  # sem nahrajte soubory mam_bot.py, requirements.txt a token.txt
+  chmod 600 token.txt
+  python3 -m venv venv
+  source venv/bin/activate
+  pip install -U -r requirements.txt
+
+B) Vytvoreni systemove sluzby /etc/systemd/system/mam-bot.service
+   (nahradte UZIVATEL svym uzivatelskym jmenem na serveru):
+
+  [Unit]
+  Description=M&M Discord Bot
+  After=network.target
+
+  [Service]
+  User=UZIVATEL
+  WorkingDirectory=/home/UZIVATEL/mam-bot
+  ExecStart=/home/UZIVATEL/mam-bot/venv/bin/python mam_bot.py
+  Restart=always
+  RestartSec=10
+
+  [Install]
+  WantedBy=multi-user.target
+
+C) Aktivace a sprava sluzby:
+  sudo systemctl daemon-reload
+  sudo systemctl enable --now mam-bot   # zapne sluzbu ihned i po startu
+  sudo systemctl status mam-bot        # kontrola (active (running))
+  sudo systemctl restart mam-bot       # restart po uprave mam_bot.py
+  sudo journalctl -u mam-bot -f        # zivy vypis logu bota
+
+
+4. SPUSTENI NA WEBOVEM BOT HOSTINGU (BOT-HOSTING.NET / DISCLOUD)
+------------------------------------------------------------------------
+A) Vytvoreni instalacniho archivu (bez slozky venv/ a bez token.txt):
+  echo "discord.py" > requirements.txt
+  zip mam-bot.zip mam_bot.py requirements.txt
+
+B) Nahrani a nastaveni promennych prostredi:
+- V panelu hostingu nahrajte mam-bot.zip (na Bot-Hosting.net ho rozbalte
+  pres Unarchive a smazte .zip) a nastavte hlavni soubor na mam_bot.py.
+- V zalozce Promenne prostredi (Environment Variables) pridejte:
+    DISCORD_TOKEN = vas token bota (zaskrtnete Tajne / Secret)
+    TZ = Europe/Prague
+
+C) Spusteni a reseni pripadne chyby opravneni pri instalaci:
+- Kliknete na Spustit (Start).
+- Pokud instalace selze na chybe Permission denied u '/home/container/.local',
+  spustte v konzoli instalaci do lokalni slozky libs:
+    pip install --target=./libs -r requirements.txt
+  a na uplny zacatek souboru mam_bot.py pridejte radky:
+    import sys
+    sys.path.insert(0, "libs")
+
+
+5. KONTROLA PO SPUSTENI
+------------------------------------------------------------------------
+- V konzoli nebo logu se musi objevit hlaska:
+    Načteno uložených úkolů: X
+    Přihlášen jako ...
+- Na Discordu se bot prepne do stavu online.
+- Pokud jste menili nazvy nebo parametry lomitkovych prikazu (/ukol,
+  /upravit_ukol, /smazat_ukol), obnovte okno Discordu zkratkou Ctrl + R,
+  aby se nacetla jejich aktualni podoba.
