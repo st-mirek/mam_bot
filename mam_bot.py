@@ -1,350 +1,884 @@
+import asyncio
 import json
 import os
 import re
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Optional
+from zoneinfo import ZoneInfo
+
 import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
-try:
-    from zoneinfo import ZoneInfo
-    PRAGUE_TZ = ZoneInfo("Europe/Prague")
-except Exception:
-    PRAGUE_TZ = None
-
-TOKEN_FILE = Path(__file__).with_name("token.txt")
+PRAGUE_TZ = ZoneInfo("Europe/Prague")
 TASKS_FILE = Path(__file__).with_name("tasks.json")
+TOKEN_FILE = Path(__file__).with_name("token.txt")
 
+# Načtení tokenu z proměnné prostředí (hosting) nebo ze souboru token.txt (lokálně)
 TOKEN = os.environ.get("DISCORD_TOKEN", "").strip()
 if not TOKEN and TOKEN_FILE.exists():
     TOKEN = TOKEN_FILE.read_text(encoding="utf-8").strip()
 if not TOKEN:
     raise RuntimeError("Chybí DISCORD_TOKEN v proměnných prostředí i soubor token.txt.")
 
-# Send reminders to DMs first, falling back to channel pings if a user has DMs disabled
-SEND_DM_REMINDERS = True
+# Hodina ranního rozesílání DM připomínek (8 = 8:00 ráno; lze změnit např. na 9)
+REMINDER_HOUR = 8
 
-# Advance reminder milestones ordered from earliest to latest
+# Minimální rozestup mezi dvěma ručními urgencemi téhož úkolu (max. 1× denně)
+MANUAL_REMIND_COOLDOWN = timedelta(hours=24)
+
+# Bezpečný limit délky karty úkolu (Discord API má strop 2 000 znaků)
+MAX_TASK_CARD_LENGTH = 1950
+
 ADVANCE_REMINDERS = [
-    ("14d", timedelta(days=14), "14 dní do deadlinu"),
-    ("7d", timedelta(days=7), "7 dní do deadlinu"),
-    ("3d", timedelta(days=3), "3 dny do deadlinu"),
-    ("24h", timedelta(hours=24), "24 hodin do deadlinu"),
+    ("14d", 14, "14 dní do deadlinu"),
+    ("7d", 7, "7 dní do deadlinu"),
+    ("3d", 3, "3 dny do deadlinu"),
+    ("24h", 1, "1 den do deadlinu"),
 ]
-
-# Repeat interval after deadline
-POST_DEADLINE_INTERVAL = timedelta(hours=24)
-# Delete closed tasks (marked with 🏁) from tasks.json after 30 days
 COMPLETED_RETENTION = timedelta(days=30)
 
 STATUSES = {
     "✅": "Hotovo",
     "🛠️": "Pracuji na tom",
     "⏳": "Nestíhám deadline",
-    "🏁": "Vše hotovo (ukončit úkol)",
 }
 
 PRIORITIES = {
-    "nizka": {"label": "Nízká", "emoji": "▰▱▱"},
-    "stredni": {"label": "Střední", "emoji": "▰▰▱"},
-    "vysoka": {"label": "Vysoká", "emoji": "▰▰▰"},
+    "nizka": {"label": "Nízká", "emoji": "`▰▱▱`"},
+    "stredni": {"label": "Střední", "emoji": "`▰▰▱`"},
+    "vysoka": {"label": "Vysoká", "emoji": "`▰▰▰`"},
 }
 
-intents = discord.Intents.default()
-intents.members = True
-intents.reactions = True
-
-bot = commands.Bot(command_prefix="!", intents=intents)
-active_tasks = {}
+# {message_id: dict}
+active_tasks: dict[int, dict] = {}
 
 
-def get_now() -> datetime:
-    """Returns current local time in Europe/Prague as naive datetime."""
-    if PRAGUE_TZ is not None:
-        return datetime.now(PRAGUE_TZ).replace(tzinfo=None)
-    return datetime.now()
+def now_prague() -> datetime:
+    return datetime.now(PRAGUE_TZ)
 
 
-def parse_deadline_date(date_str: str) -> datetime:
-    """Parses DD.MM.RRRR (optionally with spaces or trailing dot) and sets deadline to 23:59."""
-    cleaned = re.sub(r"\s+", "", date_str).rstrip(".")
-    parsed_date = datetime.strptime(cleaned, "%d.%m.%Y")
-    return parsed_date.replace(hour=23, minute=59, second=0, microsecond=0)
+def is_morning_window(now: datetime) -> bool:
+    return REMINDER_HOUR <= now.hour < 21
+
+
+def get_milestone_trigger(deadline: datetime, days_before: int) -> datetime:
+    target_date = deadline.date() - timedelta(days=days_before)
+    return datetime(
+        target_date.year,
+        target_date.month,
+        target_date.day,
+        REMINDER_HOUR,
+        0,
+        0,
+        tzinfo=PRAGUE_TZ,
+    )
+
+
+def parse_deadline(date_str: str) -> datetime:
+    cleaned = date_str.strip()
+    for fmt in ("%d.%m.%Y %H:%M", "%d.%m.%Y"):
+        try:
+            dt = datetime.strptime(cleaned, fmt)
+            if fmt == "%d.%m.%Y":
+                dt = dt.replace(hour=23, minute=59)
+            return dt.replace(tzinfo=PRAGUE_TZ)
+        except ValueError:
+            continue
+    raise ValueError("Neplatný formát data.")
+
+
+def format_deadline_str(deadline: datetime, raw_input: str) -> str:
+    if ":" in raw_input:
+        return deadline.strftime("%d.%m.%Y %H:%M")
+    return deadline.strftime("%d.%m.%Y")
+
+
+def parse_mentions(
+    guild: Optional[discord.Guild], text: str
+) -> tuple[list[int], list[int]]:
+    if not guild:
+        return [], []
+
+    raw_role_ids = [int(rid) for rid in re.findall(r"<@&(\d+)>", text)]
+    role_ids = [
+        rid
+        for rid in dict.fromkeys(raw_role_ids)
+        if guild.get_role(rid) is not None
+    ]
+
+    raw_user_ids = [int(uid) for uid in re.findall(r"<@!?(\d+)>", text)]
+    user_ids = []
+    for uid in dict.fromkeys(raw_user_ids):
+        member = guild.get_member(uid)
+        if member is not None and not member.bot:
+            user_ids.append(uid)
+
+    return role_ids, user_ids
+
+
+def get_first_line(text: str) -> str:
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped:
+            return stripped
+    return text.strip()
+
+
+def extract_title_and_links(text: str) -> tuple[str, list[str]]:
+    links: list[str] = []
+
+    def _replace_md_link(match: re.Match) -> str:
+        label, url = match.group(1).strip(), match.group(2).strip()
+        links.append(f"[{label}]({url})")
+        return label
+
+    cleaned = re.sub(r"\[([^\]]+)\]\((https?://[^\s)]+)\)", _replace_md_link, text)
+
+    def _replace_raw_url(match: re.Match) -> str:
+        raw = match.group(0).rstrip(".,;:!?)")
+        full_url = raw if raw.startswith(("http://", "https://")) else f"https://{raw}"
+        links.append(full_url)
+        return ""
+
+    cleaned = re.sub(r"(https?://[^\s<>]+|www\.[^\s<>]+)", _replace_raw_url, cleaned)
+
+    cleaned = re.sub(r"\(\s*\)", "", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" -–—:|")
+    cleaned = cleaned.replace("[", "(").replace("]", ")")
+
+    if not cleaned:
+        cleaned = "Otevřít úkol"
+
+    unique_links = list(dict.fromkeys(links))
+    return cleaned, unique_links
 
 
 def is_task_closed(data: dict) -> bool:
-    """Returns True if anyone clicked the 🏁 (all done) reaction."""
-    return len(data["statuses"].get("🏁", set())) > 0
+    return len(data.get("statuses", {}).get("🏁", set())) > 0
 
 
 def get_initial_sent_reminders(deadline: datetime, now: datetime) -> set[str]:
-    """Marks reminder milestones whose window has already passed so they don't fire immediately."""
-    remaining = deadline - now
     return {
         key
-        for key, delta, _ in ADVANCE_REMINDERS
-        if remaining <= delta
+        for key, days_before, _ in ADVANCE_REMINDERS
+        if now >= get_milestone_trigger(deadline, days_before)
     }
 
 
-def cleanup_old_tasks(now: Optional[datetime] = None) -> bool:
-    """Removes tasks that have been closed (🏁) for more than COMPLETED_RETENTION."""
-    if now is None:
-        now = get_now()
-    expired_ids = [
-        msg_id
-        for msg_id, data in active_tasks.items()
-        if is_task_closed(data)
-        and data.get("closed_at") is not None
-        and (now - data["closed_at"]) >= COMPLETED_RETENTION
-    ]
-    for msg_id in expired_ids:
+# --- Ukládání a načítání JSON ---
+
+def cleanup_old_tasks(now: datetime) -> bool:
+    to_delete = []
+    for msg_id, data in active_tasks.items():
+        closed_at = data.get("closed_at")
+        if is_task_closed(data) and closed_at and (now - closed_at) >= COMPLETED_RETENTION:
+            to_delete.append(msg_id)
+    for msg_id in to_delete:
         del active_tasks[msg_id]
-    if expired_ids:
-        print(f"Automaticky smazáno starých ukončených úkolů: {len(expired_ids)}")
-        return True
-    return False
+    return len(to_delete) > 0
 
 
 def save_tasks() -> None:
-    """Saves all tasks to tasks.json so they survive bot restarts."""
     serialized = {}
     for msg_id, data in active_tasks.items():
         serialized[str(msg_id)] = {
             "guild_id": data["guild_id"],
             "channel_id": data["channel_id"],
-            "role_ids": data["role_ids"],
+            "creator_id": data.get("creator_id"),
+            "role_ids": data.get("role_ids", []),
+            "user_ids": data.get("user_ids", []),
             "description": data["description"],
             "priority": data.get("priority", "stredni"),
             "due_date_str": data["due_date_str"],
             "deadline": data["deadline"].isoformat(),
-            "sent_reminders": sorted(data.get("sent_reminders", set())),
-            "pinged_deadline": data["pinged_deadline"],
+            "sent_reminders": list(data.get("sent_reminders", set())),
+            "overdue_card_updated": data.get("overdue_card_updated", False),
+            "pinged_deadline": data.get("pinged_deadline", False),
             "last_overdue_ping": (
                 data["last_overdue_ping"].isoformat()
-                if data["last_overdue_ping"] is not None
+                if data.get("last_overdue_ping")
+                else None
+            ),
+            "last_manual_ping": (
+                data["last_manual_ping"].isoformat()
+                if data.get("last_manual_ping")
                 else None
             ),
             "closed_at": (
-                data["closed_at"].isoformat()
-                if data.get("closed_at") is not None
-                else None
+                data["closed_at"].isoformat() if data.get("closed_at") else None
             ),
+            "last_display_date": data.get("last_display_date"),
             "statuses": {
-                emoji: list(user_ids)
-                for emoji, user_ids in data["statuses"].items()
+                k: list(v) for k, v in data.get("statuses", {}).items()
             },
         }
-
     tmp_file = TASKS_FILE.with_suffix(".json.tmp")
-    with open(tmp_file, "w", encoding="utf-8") as f:
-        json.dump(serialized, f, ensure_ascii=False, indent=2)
+    tmp_file.write_text(
+        json.dumps(serialized, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
     tmp_file.replace(TASKS_FILE)
 
 
 def load_tasks() -> None:
-    """Loads saved tasks from tasks.json on startup."""
     if not TASKS_FILE.exists():
         return
-    try:
-        with open(TASKS_FILE, "r", encoding="utf-8") as f:
-            raw_data = json.load(f)
-    except (json.JSONDecodeError, OSError) as e:
-        print(f"Chyba při načítání {TASKS_FILE}: {e}")
-        return
+    raw = json.loads(TASKS_FILE.read_text(encoding="utf-8"))
+    now = now_prague()
+    changed = False
 
-    now = get_now()
-    needs_save = False
-    active_tasks.clear()
-    for msg_id_str, item in raw_data.items():
-        msg_id = int(msg_id_str)
+    for msg_id_str, item in raw.items():
         deadline = datetime.fromisoformat(item["deadline"])
+        if deadline.tzinfo is None:
+            deadline = deadline.replace(tzinfo=PRAGUE_TZ)
+
+        last_overdue = None
+        if item.get("last_overdue_ping"):
+            last_overdue = datetime.fromisoformat(item["last_overdue_ping"])
+            if last_overdue.tzinfo is None:
+                last_overdue = last_overdue.replace(tzinfo=PRAGUE_TZ)
+
+        last_manual = None
+        if item.get("last_manual_ping"):
+            last_manual = datetime.fromisoformat(item["last_manual_ping"])
+            if last_manual.tzinfo is None:
+                last_manual = last_manual.replace(tzinfo=PRAGUE_TZ)
+
+        closed_at = None
+        if item.get("closed_at"):
+            closed_at = datetime.fromisoformat(item["closed_at"])
+            if closed_at.tzinfo is None:
+                closed_at = closed_at.replace(tzinfo=PRAGUE_TZ)
+
+        raw_statuses = item.get("statuses", {})
         statuses = {
-            emoji: set(item.get("statuses", {}).get(emoji, []))
-            for emoji in STATUSES
+            emoji: set(raw_statuses.get(emoji, []))
+            for emoji in ("✅", "🛠️", "⏳", "🏁")
         }
 
-        if "sent_reminders" in item:
-            sent_reminders = set(item["sent_reminders"])
-        else:
-            sent_reminders = get_initial_sent_reminders(deadline, now)
-            if item.get("reminded_24h"):
-                sent_reminders.add("24h")
-
-        closed_at = (
-            datetime.fromisoformat(item["closed_at"])
-            if item.get("closed_at")
-            else None
-        )
-        if len(statuses.get("🏁", set())) > 0 and closed_at is None:
+        if len(statuses["🏁"]) > 0 and closed_at is None:
             closed_at = now
-            needs_save = True
+            changed = True
 
-        active_tasks[msg_id] = {
+        pinged_deadline = item.get("pinged_deadline", False)
+        active_tasks[int(msg_id_str)] = {
             "guild_id": item["guild_id"],
             "channel_id": item["channel_id"],
-            "role_ids": item["role_ids"],
+            "creator_id": item.get("creator_id") or item.get("author_id"),
+            "role_ids": item.get("role_ids", []),
+            "user_ids": item.get("user_ids", []),
             "description": item["description"],
             "priority": item.get("priority", "stredni"),
             "due_date_str": item["due_date_str"],
             "deadline": deadline,
-            "sent_reminders": sent_reminders,
-            "pinged_deadline": item["pinged_deadline"],
-            "last_overdue_ping": (
-                datetime.fromisoformat(item["last_overdue_ping"])
-                if item.get("last_overdue_ping")
-                else None
-            ),
+            "sent_reminders": set(item.get("sent_reminders", [])),
+            "overdue_card_updated": item.get("overdue_card_updated", pinged_deadline),
+            "pinged_deadline": pinged_deadline,
+            "last_overdue_ping": last_overdue,
+            "last_manual_ping": last_manual,
             "closed_at": closed_at,
-            "last_display_date": None,
+            "last_display_date": item.get("last_display_date", now.strftime("%Y-%m-%d")),
             "statuses": statuses,
         }
 
-    if cleanup_old_tasks(now) or needs_save:
+    if cleanup_old_tasks(now) or changed:
         save_tasks()
-    print(f"Načteno uložených úkolů: {len(active_tasks)}")
 
 
-def format_czech_days(days: int) -> str:
-    if days == 1:
-        return "1 den"
-    if 2 <= days <= 4:
-        return f"{days} dny"
-    return f"{days} dní"
-
+# --- Formátování zprávy a pojistka délky ---
 
 def format_remaining_time(deadline: datetime, now: datetime) -> tuple[str, str]:
-    day_diff = (deadline.date() - now.date()).days
+    diff_seconds = (deadline - now).total_seconds()
+    if diff_seconds > 0:
+        days_left = (deadline.date() - now.date()).days
+        if days_left == 0:
+            time_str = f"dnes do {deadline.strftime('%H:%M')}"
+        elif days_left == 1:
+            time_str = "zbývá 1 den"
+        elif 2 <= days_left <= 4:
+            time_str = f"zbývají {days_left} dny"
+        else:
+            time_str = f"zbývá {days_left} dní"
 
-    if now < deadline:
-        if day_diff == 0:
-            return "🟡", f"dnes do {deadline.strftime('%H:%M')}"
-        time_str = f"zbývá {format_czech_days(day_diff)}"
-        if day_diff > 3:
-            return "🟢", time_str
-        return "🟡", time_str
+        emoji = "🟢" if diff_seconds > 86400 else "🟡"
+        return emoji, time_str
 
-    overdue_days = abs(day_diff)
-    if overdue_days == 0:
-        return "🔴", f"po deadlinu (dnes v {deadline.strftime('%H:%M')})"
-    return "🔴", f"po deadlinu o {format_czech_days(overdue_days)}"
+    overdue_days = max(1, (now.date() - deadline.date()).days)
+    if overdue_days == 1:
+        overdue_str = "po deadlinu o 1 den"
+    elif 2 <= overdue_days <= 4:
+        overdue_str = f"po deadlinu o {overdue_days} dny"
+    else:
+        overdue_str = f"po deadlinu o {overdue_days} dní"
+    return "🔴", overdue_str
+
+
+def format_more_people_suffix(hidden_count: int) -> str:
+    if hidden_count == 1:
+        return "… a další 1 člověk"
+    if 2 <= hidden_count <= 4:
+        return f"… a další {hidden_count} lidé"
+    return f"… a dalších {hidden_count} lidí"
+
+
+def format_user_mentions_list(user_ids: list[int], limit: Optional[int] = None) -> str:
+    if not user_ids:
+        return "—"
+    if limit is None or limit >= len(user_ids):
+        return ", ".join(f"<@{uid}>" for uid in user_ids)
+    if limit <= 0:
+        return f"celkem {len(user_ids)} lidí"
+    shown = ", ".join(f"<@{uid}>" for uid in user_ids[:limit])
+    hidden = len(user_ids) - limit
+    return f"{shown} {format_more_people_suffix(hidden)}"
+
+
+def format_target_mentions_list(
+    role_ids: list[int], user_ids: list[int], limit: Optional[int] = None
+) -> str:
+    all_mentions = [f"<@&{rid}>" for rid in role_ids] + [
+        f"<@{uid}>" for uid in user_ids
+    ]
+    if not all_mentions:
+        return "—"
+    if limit is None or limit >= len(all_mentions):
+        return " ".join(all_mentions)
+    if limit <= 0:
+        return f"celkem {len(all_mentions)} rolí/lidí"
+    shown = " ".join(all_mentions[:limit])
+    hidden = len(all_mentions) - limit
+    return f"{shown} ({format_more_people_suffix(hidden)})"
 
 
 def build_task_message(data: dict) -> str:
-    now = get_now()
-    priority_info = PRIORITIES.get(data.get("priority", "stredni"), PRIORITIES["stredni"])
+    now = now_prague()
     closed = is_task_closed(data)
     overdue = not closed and now >= data["deadline"]
 
-    if closed:
-        header = f"## 🏁 Úkol (UKONČENO): {data['description']}"
-        deadline_line = f"⏰ **Do kdy:** {data['due_date_str']} (🏁 **Vše hotovo — úkol ukončen**)"
-        footer = "*Úkol byl uzavřen kliknutím na 🏁. Bot už neposílá žádné připomínky.*"
-    elif overdue:
-        time_emoji, time_text = format_remaining_time(data["deadline"], now)
-        header = f"# 🚨 PO DEADLINU: {data['description']}"
-        deadline_line = f"⏰ **Do kdy:** {data['due_date_str']} ({time_emoji} **{time_text}**)"
-        footer = "*✅ Splnil jsem svou část (vypne pingy mně) | 🏁 Vše komplet hotovo (uzavře celý úkol a vypne pingy všem).*"
-    else:
-        time_emoji, time_text = format_remaining_time(data["deadline"], now)
-        header = f"## 📌 Úkol: {data['description']}"
-        deadline_line = f"⏰ **Do kdy:** {data['due_date_str']} ({time_emoji} **{time_text}**)"
-        footer = "*✅ Splnil jsem svou část (vypne pingy mně) | 🏁 Vše komplet hotovo (uzavře celý úkol a vypne pingy všem).*"
-
-    role_mentions = " ".join(f"<@&{rid}>" for rid in data["role_ids"])
-    status_lines = []
-    for emoji, label in STATUSES.items():
-        users = data["statuses"][emoji]
-        user_list = ", ".join(f"<@{uid}>" for uid in users) if users else "—"
-        status_lines.append(f"{emoji} **{label}:** {user_list}")
-
-    status_block = "\n".join(status_lines)
-    return (
-        f"{header}\n"
-        f"**Priorita:** {priority_info['emoji']} {priority_info['label']}\n"
-        f"{deadline_line}\n"
-        f"👥 **Týká se:** {role_mentions}\n\n"
-        f"{status_block}\n\n"
-        f"{footer}"
+    priority_info = PRIORITIES.get(
+        data.get("priority", "stredni"), PRIORITIES["stredni"]
     )
+    time_emoji, time_text = format_remaining_time(data["deadline"], now)
+
+    role_ids = data.get("role_ids", [])
+    user_ids = data.get("user_ids", [])
+    total_targets = len(role_ids) + len(user_ids)
+
+    sorted_statuses = {
+        emoji: sorted(data["statuses"].get(emoji, set()))
+        for emoji in STATUSES
+    }
+    status_limits: dict[str, int] = {
+        emoji: len(uids) for emoji, uids in sorted_statuses.items()
+    }
+    target_limit: int = total_targets
+    desc_text: str = data["description"]
+
+    def _render() -> str:
+        if closed:
+            header = f"## 🏁 UKONČENO: {desc_text}"
+            deadline_line = f"⏰ **Termín:** {data['due_date_str']} (✅ **uzavřeno**)"
+        elif overdue:
+            header = f"# 🚨 PO DEADLINU: {desc_text}"
+            deadline_line = (
+                f"⏰ **Do kdy:** {data['due_date_str']} ({time_emoji} **{time_text}**)"
+            )
+        else:
+            header = f"## 📌 Úkol: {desc_text}"
+            deadline_line = (
+                f"⏰ **Do kdy:** {data['due_date_str']} ({time_emoji} **{time_text}**)"
+            )
+
+        target_mentions = format_target_mentions_list(role_ids, user_ids, target_limit)
+
+        status_lines = []
+        for emoji, label in STATUSES.items():
+            user_list = format_user_mentions_list(
+                sorted_statuses[emoji], status_limits[emoji]
+            )
+            status_lines.append(f"{emoji} **{label}:** {user_list}")
+
+        status_block = "\n".join(status_lines)
+        return (
+            f"{header}\n"
+            f"**Priorita:** {priority_info['emoji']} {priority_info['label']}\n"
+            f"{deadline_line}\n"
+            f"👥 **Týká se:** {target_mentions}\n\n"
+            f"{status_block}\n\n"
+            f"*Stav přepínejte tlačítky níže (`✅ Hotovo` vypne vaše pingy; `🏁 Ukončit` uzavře úkol pro všechny).*"
+        )
+
+    message = _render()
+    if len(message) <= MAX_TASK_CARD_LENGTH:
+        return message
+
+    # 1. Zkracovat nejdelší seznamy jmen ve stavech (ponechat alespoň 3 jména, je-li místo)
+    while len(message) > MAX_TASK_CARD_LENGTH:
+        longest_emoji = max(status_limits, key=lambda k: status_limits[k])
+        if status_limits[longest_emoji] <= 3:
+            break
+        status_limits[longest_emoji] -= 1
+        message = _render()
+
+    # 2. Pokud je zpráva stále dlouhá, zkrátit i výpis v řádku „Týká se:“
+    while len(message) > MAX_TASK_CARD_LENGTH and target_limit > 3:
+        target_limit -= 1
+        message = _render()
+
+    # 3. Další zkrácení seznamů jmen až na souhrnný počet, pokud je extrémně dlouhé zadání
+    while len(message) > MAX_TASK_CARD_LENGTH:
+        longest_emoji = max(status_limits, key=lambda k: status_limits[k])
+        if status_limits[longest_emoji] <= 0:
+            break
+        status_limits[longest_emoji] -= 1
+        message = _render()
+
+    while len(message) > MAX_TASK_CARD_LENGTH and target_limit > 1:
+        target_limit -= 1
+        message = _render()
+
+    # 4. Nouzová pojistka, pokud samotný text zadání přesahuje limit Discordu (2 000 znaků)
+    if len(message) > MAX_TASK_CARD_LENGTH:
+        overflow = len(message) - MAX_TASK_CARD_LENGTH + 1
+        if overflow < len(desc_text):
+            desc_text = desc_text[:-overflow].rstrip() + "…"
+            message = _render()
+
+    if len(message) > 2000:
+        message = message[:1999] + "…"
+
+    return message
 
 
 def get_remaining_members(guild: discord.Guild, data: dict) -> list[discord.Member]:
-    """Returns members of the task's roles who have not clicked ✅ yet."""
-    target_users = {}
-    for rid in data["role_ids"]:
+    target_users: dict[int, discord.Member] = {}
+
+    for rid in data.get("role_ids", []):
         role = guild.get_role(rid)
         if role:
             for member in role.members:
                 if not member.bot:
                     target_users[member.id] = member
 
-    completed_ids = data["statuses"]["✅"]
+    for uid in data.get("user_ids", []):
+        member = guild.get_member(uid)
+        if member and not member.bot:
+            target_users[member.id] = member
+
+    completed_ids = data["statuses"].get("✅", set())
     return [
-        member
-        for uid, member in target_users.items()
-        if uid not in completed_ids
+        member for uid, member in target_users.items() if uid not in completed_ids
     ]
 
 
-async def notify_remaining_members(
-    channel: discord.abc.Messageable,
-    guild_id: int,
-    msg_id: int,
-    members: list[discord.Member],
-    message_text: str,
+# --- Upozornění zadavateli při kliknutí na [⏳ Nestíhám] ---
+
+async def notify_creator_delayed(
+    interaction: discord.Interaction,
+    data: dict,
 ) -> None:
-    """Sends a DM with a direct task link to remaining members; falls back to channel ping if DMs are closed."""
-    if not members:
+    if not interaction.message:
         return
 
-    if not SEND_DM_REMINDERS:
-        mentions = " ".join(m.mention for m in members)
-        await channel.send(
-            f"{message_text}\nZbývá dokončit (kliknout na ✅): {mentions}",
-            allowed_mentions=discord.AllowedMentions(users=True),
-        )
+    creator_id = data.get("creator_id") or data.get("author_id")
+    if not creator_id:
+        meta = getattr(interaction.message, "interaction_metadata", None)
+        if meta and getattr(meta, "user", None):
+            creator_id = meta.user.id
+        else:
+            legacy_inter = getattr(interaction.message, "interaction", None)
+            if legacy_inter and getattr(legacy_inter, "user", None):
+                creator_id = legacy_inter.user.id
+        if creator_id:
+            data["creator_id"] = creator_id
+            save_tasks()
+
+    if not creator_id or creator_id == interaction.user.id:
         return
 
-    task_url = f"https://discord.com/channels/{guild_id}/{channel.id}/{msg_id}"
-    failed_dm_members = []
-
-    for member in members:
+    creator: Optional[discord.abc.User] = None
+    if interaction.guild:
+        creator = interaction.guild.get_member(creator_id)
+    if creator is None:
+        creator = bot.get_user(creator_id)
+    if creator is None:
         try:
-            await member.send(
-                f"{message_text}\n"
-                f"👉 **Odkaz na úkol (pro odkliknutí ✅):** {task_url}"
-            )
-        except (discord.Forbidden, discord.HTTPException):
-            failed_dm_members.append(member)
+            creator = await bot.fetch_user(creator_id)
+        except discord.HTTPException:
+            return
 
-    if failed_dm_members:
-        mentions = " ".join(m.mention for m in failed_dm_members)
-        await channel.send(
-            f"{message_text}\n"
-            f"Zbývá dokončit (kliknout na ✅): {mentions}",
-            allowed_mentions=discord.AllowedMentions(users=True),
+    jump_url = (
+        f"https://discord.com/channels/{data['guild_id']}/{data['channel_id']}/{interaction.message.id}"
+    )
+    title_line = get_first_line(data["description"])
+    dm_text = (
+        f"⏳ **Řešitel hlásí, že nestíhá deadline:**\n"
+        f"👤 **Řešitel:** {interaction.user.mention} ({interaction.user.display_name})\n"
+        f"📌 **Úkol:** {title_line}\n"
+        f"⏰ **Aktuální termín:** {data['due_date_str']}\n"
+        f"👉 **Otevřít úkol:** {jump_url}\n"
+        f"*Termín můžeš případně posunout příkazem `/upravit_ukol`.*"
+    )
+
+    try:
+        await creator.send(dm_text)
+        await interaction.followup.send(
+            f"📩 Zadavatel úkolu (<@{creator_id}>) dostal upozornění do soukromé zprávy.",
+            ephemeral=True,
         )
+    except discord.HTTPException:
+        try:
+            await interaction.followup.send(
+                f"⏳ {interaction.user.mention} hlásí, že nestíhá úkol **{title_line}** "
+                f"(<@{creator_id}> má vypnuté DM, proto upozorňuji zde).",
+                allowed_mentions=discord.AllowedMentions(
+                    users=[discord.Object(id=creator_id)]
+                ),
+            )
+        except discord.HTTPException:
+            pass
+
+
+# --- Ruční připomenutí mimo harmonogram ([🔔 Urgovat] / /urgovat) ---
+
+async def send_manual_reminder(
+    interaction: discord.Interaction,
+    msg_id: int,
+    data: dict,
+    custom_note: Optional[str] = None,
+) -> None:
+    if is_task_closed(data):
+        await interaction.response.send_message(
+            "Tento úkol je již ukončený, není koho urgovat.", ephemeral=True
+        )
+        return
+
+    now = now_prague()
+    last_manual = data.get("last_manual_ping")
+    if last_manual is not None and (now - last_manual) < MANUAL_REMIND_COOLDOWN:
+        total_mins = max(
+            1, int((MANUAL_REMIND_COOLDOWN - (now - last_manual)).total_seconds() // 60)
+        )
+        hours, mins = divmod(total_mins, 60)
+        if hours and mins:
+            wait_str = f"{hours} h {mins} min"
+        elif hours:
+            wait_str = f"{hours} h"
+        else:
+            wait_str = f"{mins} min"
+        await interaction.response.send_message(
+            f"⏳ Tento úkol už byl dnes ručně urgován (limit je 1× za den). "
+            f"Další urgenci bude možné poslat za **{wait_str}**.",
+            ephemeral=True,
+        )
+        return
+
+    guild = interaction.guild or bot.get_guild(data["guild_id"])
+    if not guild:
+        await interaction.response.send_message(
+            "Nepodařilo se načíst server tohoto úkolu.", ephemeral=True
+        )
+        return
+
+    all_remaining = get_remaining_members(guild, data)
+    if not all_remaining:
+        await interaction.response.send_message(
+            "🎉 Všichni přiřazení řešitelé už mají tento úkol označený jako **✅ Hotovo**!",
+            ephemeral=True,
+        )
+        return
+
+    remaining_members = [m for m in all_remaining if m.id != interaction.user.id]
+    if not remaining_members:
+        await interaction.response.send_message(
+            "🎉 Všichni ostatní řešitelé už mají tento úkol označený jako **✅ Hotovo** (zbýváš už jen ty)!",
+            ephemeral=True,
+        )
+        return
+
+    await interaction.response.defer(ephemeral=True)
+
+    data["last_manual_ping"] = now
+    save_tasks()
+
+    time_emoji, time_text = format_remaining_time(data["deadline"], now)
+    title_line = get_first_line(data["description"])
+    jump_url = (
+        f"https://discord.com/channels/{data['guild_id']}/{data['channel_id']}/{msg_id}"
+    )
+    cleaned_note = custom_note.strip() if custom_note else ""
+    note_block = f"\n💬 **Zpráva:** {cleaned_note}" if cleaned_note else ""
+
+    dm_text = (
+        f"🔔 **Připomenutí úkolu od {interaction.user.display_name}:**\n"
+        f"📌 **Úkol:** {title_line}\n"
+        f"⏰ **Termín:** {data['due_date_str']} ({time_emoji} {time_text})"
+        f"{note_block}\n"
+        f"👉 **Otevřít úkol a odkliknout stav:** {jump_url}"
+    )
+
+    dm_sent: list[discord.Member] = []
+    dm_failed: list[discord.Member] = []
+    for member in remaining_members:
+        try:
+            await member.send(dm_text)
+            dm_sent.append(member)
+        except discord.HTTPException:
+            dm_failed.append(member)
+
+    if dm_failed:
+        channel = bot.get_channel(data["channel_id"])
+        if not channel:
+            try:
+                channel = await bot.fetch_channel(data["channel_id"])
+            except discord.HTTPException:
+                channel = None
+        if channel and isinstance(channel, discord.abc.Messageable):
+            fallback_mentions = " ".join(m.mention for m in dm_failed)
+            note_inline = f" — *{cleaned_note}*" if cleaned_note else ""
+            try:
+                await channel.send(
+                    f"🔔 **Připomenutí úkolu ({title_line}) od {interaction.user.display_name}:**{note_inline}\n"
+                    f"Stále chybí dokončení od: {fallback_mentions}",
+                    allowed_mentions=discord.AllowedMentions(users=True),
+                )
+            except discord.HTTPException:
+                pass
+
+    report_lines = []
+    if dm_sent:
+        sent_list = ", ".join(m.display_name for m in dm_sent)
+        report_lines.append(
+            f"📩 **Soukromá zpráva odeslána ({len(dm_sent)}):** {sent_list}"
+        )
+    if dm_failed:
+        failed_list = ", ".join(m.display_name for m in dm_failed)
+        report_lines.append(
+            f"📢 **Vypnuté DM — označeno v kanálu ({len(dm_failed)}):** {failed_list}"
+        )
+
+    await interaction.followup.send("\n".join(report_lines), ephemeral=True)
+
+
+# --- Nativní tlačítka (discord.ui.View) ---
+
+class TaskActionView(discord.ui.View):
+    def __init__(self, closed: bool = False):
+        super().__init__(timeout=None)
+        self.btn_done.disabled = closed
+        self.btn_working.disabled = closed
+        self.btn_delayed.disabled = closed
+        self.btn_remind.disabled = closed
+        if closed:
+            self.btn_toggle_close.label = "Znovu otevřít"
+            self.btn_toggle_close.emoji = "🔓"
+            self.btn_toggle_close.style = discord.ButtonStyle.secondary
+        else:
+            self.btn_toggle_close.label = "Ukončit"
+            self.btn_toggle_close.emoji = "🏁"
+            self.btn_toggle_close.style = discord.ButtonStyle.danger
+
+    async def _handle_status_click(
+        self, interaction: discord.Interaction, status_key: str
+    ) -> None:
+        if not interaction.message:
+            return
+
+        data = active_tasks.get(interaction.message.id)
+        if not data:
+            await interaction.response.send_message(
+                "Tento úkol už nebyl nalezen mezi aktivními úkoly.", ephemeral=True
+            )
+            return
+
+        if is_task_closed(data):
+            await interaction.response.send_message(
+                "Tento úkol je již ukončený.", ephemeral=True
+            )
+            return
+
+        user_id = interaction.user.id
+        statuses = data["statuses"]
+        already_selected = user_id in statuses[status_key]
+
+        # Vzájemné vyloučení: smaže uživatele ze všech 3 stavů a případně nastaví nový
+        for key in STATUSES:
+            statuses[key].discard(user_id)
+        if not already_selected:
+            statuses[status_key].add(user_id)
+
+        save_tasks()
+        await interaction.response.edit_message(
+            content=build_task_message(data),
+            view=TaskActionView(closed=False),
+            allowed_mentions=discord.AllowedMentions(roles=True, users=False),
+        )
+
+        if status_key == "⏳" and not already_selected:
+            await notify_creator_delayed(interaction, data)
+
+    @discord.ui.button(
+        label="Hotovo",
+        emoji="✅",
+        style=discord.ButtonStyle.success,
+        custom_id="mam_task:done",
+        row=0,
+    )
+    async def btn_done(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ):
+        await self._handle_status_click(interaction, "✅")
+
+    @discord.ui.button(
+        label="Pracuji",
+        emoji="🛠️",
+        style=discord.ButtonStyle.primary,
+        custom_id="mam_task:working",
+        row=0,
+    )
+    async def btn_working(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ):
+        await self._handle_status_click(interaction, "🛠️")
+
+    @discord.ui.button(
+        label="Nestíhám",
+        emoji="⏳",
+        style=discord.ButtonStyle.secondary,
+        custom_id="mam_task:delayed",
+        row=0,
+    )
+    async def btn_delayed(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ):
+        await self._handle_status_click(interaction, "⏳")
+
+    @discord.ui.button(
+        label="Urgovat",
+        emoji="🔔",
+        style=discord.ButtonStyle.secondary,
+        custom_id="mam_task:remind",
+        row=1,
+    )
+    async def btn_remind(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ):
+        if not interaction.message:
+            return
+
+        data = active_tasks.get(interaction.message.id)
+        if not data:
+            await interaction.response.send_message(
+                "Tento úkol už nebyl nalezen mezi aktivními úkoly.", ephemeral=True
+            )
+            return
+
+        await send_manual_reminder(interaction, interaction.message.id, data)
+
+    @discord.ui.button(
+        label="Ukončit",
+        emoji="🏁",
+        style=discord.ButtonStyle.danger,
+        custom_id="mam_task:toggle_close",
+        row=1,
+    )
+    async def btn_toggle_close(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ):
+        if not interaction.message:
+            return
+
+        data = active_tasks.get(interaction.message.id)
+        if not data:
+            await interaction.response.send_message(
+                "Tento úkol už nebyl nalezen.", ephemeral=True
+            )
+            return
+
+        closed_set = data["statuses"].setdefault("🏁", set())
+        if not is_task_closed(data):
+            closed_set.add(interaction.user.id)
+            data["closed_at"] = now_prague()
+            save_tasks()
+            await interaction.response.edit_message(
+                content=build_task_message(data),
+                view=TaskActionView(closed=True),
+                allowed_mentions=discord.AllowedMentions(roles=True, users=False),
+            )
+            await interaction.followup.send(
+                f"🏁 **Úkol uzavřel {interaction.user.mention}** — všechny další připomínky jsou vypnuty.",
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+        else:
+            closed_set.clear()
+            data["closed_at"] = None
+            save_tasks()
+            await interaction.response.edit_message(
+                content=build_task_message(data),
+                view=TaskActionView(closed=False),
+                allowed_mentions=discord.AllowedMentions(roles=True, users=False),
+            )
+            await interaction.followup.send(
+                f"🔓 **Úkol znovu otevřel {interaction.user.mention}.**",
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+
+
+# --- Inicializace bota ---
+
+class MamTaskBot(commands.Bot):
+    def __init__(self):
+        intents = discord.Intents.default()
+        intents.members = True
+        super().__init__(command_prefix="!", intents=intents)
+
+    async def setup_hook(self) -> None:
+        self.add_view(TaskActionView())
+        await self.tree.sync()
+
+
+bot = MamTaskBot()
 
 
 @bot.event
 async def on_ready():
-    await bot.tree.sync()
     if not check_deadlines.is_running():
         check_deadlines.start()
-    print(f"Přihlášen jako {bot.user}")
+    print(f"Přihlášen jako {bot.user} (načteno úkolů: {len(active_tasks)})")
 
+
+async def update_message(channel_id: int, message_id: int) -> None:
+    data = active_tasks.get(message_id)
+    if not data:
+        return
+    channel = bot.get_channel(channel_id)
+    if not channel:
+        try:
+            channel = await bot.fetch_channel(channel_id)
+        except discord.HTTPException:
+            return
+    try:
+        msg = await channel.fetch_message(message_id)
+        await msg.edit(
+            content=build_task_message(data),
+            view=TaskActionView(closed=is_task_closed(data)),
+            allowed_mentions=discord.AllowedMentions(roles=True, users=False),
+        )
+    except discord.HTTPException:
+        pass
+
+
+# --- Lomítkové příkazy ---
 
 @bot.tree.command(
     name="ukol",
-    description="Zadá úkol se stavovými reakcemi, prioritou a časovanými připomínkami",
+    description="Zadá úkol s tlačítky stavů, prioritou a časovanými připomínkami",
 )
 @app_commands.describe(
-    zadani="Text úkolu (např. 1. kolo korektur témátka 33.2)",
-    do_kdy="Datum deadlinu ve formátu DD.MM.RRRR (např. 15.12.2026; čas je vždy 23:59)",
-    role="Označte jednu nebo více rolí pomocí @ (např. @Odborný korektor @Jazykový korektor)",
+    zadani="Text úkolu (první řádek se zobrazí jako nadpis v přehledu)",
+    do_kdy="Termín ve formátu DD.MM.RRRR nebo DD.MM.RRRR HH:MM (např. 15.12.2026)",
+    komu="Označte @role a/nebo konkrétní @uživatele (např. @TeXař @Honza)",
     priorita="Priorita úkolu",
 )
 @app_commands.choices(
@@ -358,109 +892,138 @@ async def create_task(
     interaction: discord.Interaction,
     zadani: str,
     do_kdy: str,
-    role: str,
+    komu: str,
     priorita: str = "stredni",
 ):
     try:
-        deadline = parse_deadline_date(do_kdy)
+        deadline = parse_deadline(do_kdy)
     except ValueError:
         await interaction.response.send_message(
-            "Špatný formát data. Použijte `DD.MM.RRRR`, např. `15.12.2026`.",
+            "Špatný formát času. Použijte `DD.MM.RRRR` nebo `DD.MM.RRRR HH:MM`, např. `15.12.2026`.",
             ephemeral=True,
         )
         return
 
-    now = get_now()
+    now = now_prague()
     if deadline < now:
         await interaction.response.send_message(
-            "Neplatné datum, nelze zadávat úkol do minulosti.",
+            "Neplatný čas, nelze zadávat úkol do minulosti.",
             ephemeral=True,
         )
         return
 
-    raw_role_ids = [int(rid) for rid in re.findall(r"<@&(\d+)>", role)]
-    role_ids = [
-        rid
-        for rid in dict.fromkeys(raw_role_ids)
-        if interaction.guild and interaction.guild.get_role(rid) is not None
-    ]
+    role_ids, user_ids = parse_mentions(interaction.guild, komu)
 
-    if not role_ids:
+    if not role_ids and not user_ids:
         await interaction.response.send_message(
-            "Nebyla nalezena žádná platná role. Označte role pomocí `@NázevRole` (vyberte je z nabídky).",
+            "Nebyla nalezena žádná platná role ani uživatel. Označte je pomocí `@` z nabídky.",
             ephemeral=True,
         )
         return
 
-    normalized_due = deadline.strftime("%d.%m.%Y")
     data = {
         "guild_id": interaction.guild_id,
         "channel_id": interaction.channel_id,
+        "creator_id": interaction.user.id,
         "role_ids": role_ids,
+        "user_ids": user_ids,
         "description": zadani,
         "priority": priorita,
-        "due_date_str": normalized_due,
+        "due_date_str": format_deadline_str(deadline, do_kdy),
         "deadline": deadline,
         "sent_reminders": get_initial_sent_reminders(deadline, now),
+        "overdue_card_updated": False,
         "pinged_deadline": False,
         "last_overdue_ping": None,
+        "last_manual_ping": None,
         "closed_at": None,
-        "last_display_date": now.date().isoformat(),
-        "statuses": {emoji: set() for emoji in STATUSES},
+        "last_display_date": now.strftime("%Y-%m-%d"),
+        "statuses": {emoji: set() for emoji in ("✅", "🛠️", "⏳", "🏁")},
     }
 
     await interaction.response.send_message(
-        build_task_message(data),
-        allowed_mentions=discord.AllowedMentions(roles=True, users=False),
+        content=build_task_message(data),
+        view=TaskActionView(closed=False),
+        allowed_mentions=discord.AllowedMentions(roles=True, users=True),
     )
     message = await interaction.original_response()
     active_tasks[message.id] = data
     save_tasks()
 
-    for emoji in STATUSES:
-        await message.add_reaction(emoji)
-
 
 async def active_task_autocomplete(
-    interaction: discord.Interaction,
-    current: str,
+    interaction: discord.Interaction, current: str
 ) -> list[app_commands.Choice[str]]:
     choices = []
     for msg_id, data in active_tasks.items():
         if data["guild_id"] != interaction.guild_id or is_task_closed(data):
             continue
-        label = f"{data['description']} ({data['due_date_str']})"
+        title_line = get_first_line(data["description"])
+        label = f"{title_line} ({data['due_date_str']})"
         if current.lower() in label.lower():
             choices.append(app_commands.Choice(name=label[:100], value=str(msg_id)))
     return choices[:25]
 
 
 async def all_task_autocomplete(
-    interaction: discord.Interaction,
-    current: str,
+    interaction: discord.Interaction, current: str
 ) -> list[app_commands.Choice[str]]:
     choices = []
     for msg_id, data in active_tasks.items():
         if data["guild_id"] != interaction.guild_id:
             continue
-        closed_tag = " [UKONČENO]" if is_task_closed(data) else ""
-        label = f"{data['description']} ({data['due_date_str']}){closed_tag}"
+        prefix = "🏁 " if is_task_closed(data) else ""
+        title_line = get_first_line(data["description"])
+        label = f"{prefix}{title_line} ({data['due_date_str']})"
         if current.lower() in label.lower():
             choices.append(app_commands.Choice(name=label[:100], value=str(msg_id)))
     return choices[:25]
 
 
 @bot.tree.command(
-    name="upravit_ukol",
-    description="Upraví zadání, datum deadlinu, role nebo prioritu existujícího úkolu",
+    name="urgovat",
+    description="Jednorázově pošle DM připomínku všem zbývajícím řešitelům vybraného úkolu (max. 1× denně)",
 )
 @app_commands.describe(
-    ukol="Vyberte aktivní úkol ze seznamu (nebo vložte ID / odkaz na zprávu)",
-    zadani="Nový text úkolu (nechte prázdné, pokud nechcete měnit)",
-    do_kdy="Nové datum deadlinu ve formátu DD.MM.RRRR (čas je vždy 23:59; nechte prázdné, pokud nechcete měnit)",
-    role="Nové role pomocí @ (nahradí původní role; nechte prázdné, pokud nechcete měnit)",
-    priorita="Nová priorita úkolu (nechte prázdné, pokud nechcete měnit)",
+    ukol="Vyberte aktivní úkol ze seznamu",
+    zprava="Volitelná doplňující zpráva nebo poznámka pro řešitele",
 )
+@app_commands.autocomplete(ukol=active_task_autocomplete)
+async def remind_task_command(
+    interaction: discord.Interaction,
+    ukol: str,
+    zprava: Optional[str] = None,
+):
+    match = re.search(r"(\d{17,20})$", ukol.strip())
+    if not match:
+        await interaction.response.send_message(
+            "Neplatný úkol. Vyberte prosím aktivní úkol z nabídky.", ephemeral=True
+        )
+        return
+
+    msg_id = int(match.group(1))
+    data = active_tasks.get(msg_id)
+    if not data or data["guild_id"] != interaction.guild_id:
+        await interaction.response.send_message(
+            "Tento úkol nebyl nalezen.", ephemeral=True
+        )
+        return
+
+    await send_manual_reminder(interaction, msg_id, data, custom_note=zprava)
+
+
+@bot.tree.command(
+    name="upravit_ukol",
+    description="Upraví zadání, termín, řešitele nebo prioritu existujícího úkolu",
+)
+@app_commands.describe(
+    ukol="Vyberte úkol ze seznamu",
+    zadani="Nový text úkolu (nepovinné)",
+    do_kdy="Nový termín ve formátu DD.MM.RRRR nebo DD.MM.RRRR HH:MM (nepovinné)",
+    komu="Nové @role a/nebo @uživatelé, kterých se úkol týká (nepovinné)",
+    priorita="Nová priorita úkolu (nepovinné)",
+)
+@app_commands.autocomplete(ukol=active_task_autocomplete)
 @app_commands.choices(
     priorita=[
         app_commands.Choice(name="▰▱▱ Nízká", value="nizka"),
@@ -468,27 +1031,18 @@ async def all_task_autocomplete(
         app_commands.Choice(name="▰▰▰ Vysoká", value="vysoka"),
     ]
 )
-@app_commands.autocomplete(ukol=active_task_autocomplete)
 async def edit_task(
     interaction: discord.Interaction,
     ukol: str,
     zadani: Optional[str] = None,
     do_kdy: Optional[str] = None,
-    role: Optional[str] = None,
+    komu: Optional[str] = None,
     priorita: Optional[str] = None,
 ):
-    if zadani is None and do_kdy is None and role is None and priorita is None:
-        await interaction.response.send_message(
-            "Nevyplnil jste žádnou změnu. Zadejte alespoň jeden parametr k úpravě (`zadani`, `do_kdy`, `role` nebo `priorita`).",
-            ephemeral=True,
-        )
-        return
-
     match = re.search(r"(\d{17,20})$", ukol.strip())
     if not match:
         await interaction.response.send_message(
-            "Neplatný úkol. Vyberte prosím aktivní úkol z nabídky.",
-            ephemeral=True,
+            "Neplatný úkol. Vyberte prosím úkol z nabídky.", ephemeral=True
         )
         return
 
@@ -496,109 +1050,93 @@ async def edit_task(
     data = active_tasks.get(msg_id)
     if not data or data["guild_id"] != interaction.guild_id:
         await interaction.response.send_message(
-            "Tento úkol nebyl nalezen mezi aktivními úkoly.",
-            ephemeral=True,
+            "Tento úkol nebyl nalezen.", ephemeral=True
         )
         return
 
-    now = get_now()
-    new_deadline = None
-    if do_kdy is not None:
+    if not any([zadani, do_kdy, komu, priorita]):
+        await interaction.response.send_message(
+            "Nevyplnil jsi žádnou změnu.", ephemeral=True
+        )
+        return
+
+    now = now_prague()
+    changes = []
+
+    if zadani:
+        data["description"] = zadani
+        changes.append(f"**Zadání:** {zadani}")
+
+    if do_kdy:
         try:
-            new_deadline = parse_deadline_date(do_kdy)
+            new_deadline = parse_deadline(do_kdy)
         except ValueError:
             await interaction.response.send_message(
-                "Špatný formát data. Použijte `DD.MM.RRRR`, např. `15.12.2026`.",
+                "Špatný formát času. Použijte `DD.MM.RRRR` nebo `DD.MM.RRRR HH:MM`.",
                 ephemeral=True,
             )
             return
         if new_deadline < now:
             await interaction.response.send_message(
-                "Neplatné datum, nelze nastavit deadline do minulosti.",
-                ephemeral=True,
+                "Neplatný čas, nelze nastavit deadline do minulosti.", ephemeral=True
             )
             return
-
-    new_role_ids = None
-    if role is not None:
-        raw_role_ids = [int(rid) for rid in re.findall(r"<@&(\d+)>", role)]
-        new_role_ids = [
-            rid
-            for rid in dict.fromkeys(raw_role_ids)
-            if interaction.guild and interaction.guild.get_role(rid) is not None
-        ]
-        if not new_role_ids:
-            await interaction.response.send_message(
-                "Nebyla nalezena žádná platná role. Označte role pomocí `@NázevRole` (vyberte je z nabídky).",
-                ephemeral=True,
-            )
-            return
-
-    changes = []
-
-    if zadani is not None and zadani != data["description"]:
-        old_desc = data["description"]
-        data["description"] = zadani
-        changes.append(f"• **Zadání:** ~~{old_desc}~~ → **{zadani}**")
-
-    if new_deadline is not None:
-        old_due = data["due_date_str"]
-        normalized_due = new_deadline.strftime("%d.%m.%Y")
         data["deadline"] = new_deadline
-        data["due_date_str"] = normalized_due
+        data["due_date_str"] = format_deadline_str(new_deadline, do_kdy)
         data["sent_reminders"] = get_initial_sent_reminders(new_deadline, now)
+        data["overdue_card_updated"] = False
         data["pinged_deadline"] = False
         data["last_overdue_ping"] = None
-        changes.append(f"• **Termín:** ~~{old_due}~~ → **{normalized_due}** (23:59)")
+        changes.append(f"**Termín:** {data['due_date_str']}")
 
-    if new_role_ids is not None:
-        data["role_ids"] = new_role_ids
-        role_mentions = " ".join(f"<@&{rid}>" for rid in new_role_ids)
-        changes.append(f"• **Role:** {role_mentions}")
+    if komu:
+        role_ids, user_ids = parse_mentions(interaction.guild, komu)
+        if not role_ids and not user_ids:
+            await interaction.response.send_message(
+                "Nebyla nalezena žádná platná role ani uživatel.", ephemeral=True
+            )
+            return
+        data["role_ids"] = role_ids
+        data["user_ids"] = user_ids
+        mentions = [f"<@&{rid}>" for rid in role_ids] + [
+            f"<@{uid}>" for uid in user_ids
+        ]
+        changes.append("**Týká se:** " + " ".join(mentions))
 
-    if priorita is not None and priorita != data.get("priority"):
-        old_p = PRIORITIES.get(data.get("priority", "stredni"), PRIORITIES["stredni"])
-        new_p = PRIORITIES[priorita]
+    if priorita:
         data["priority"] = priorita
         changes.append(
-            f"• **Priorita:** {old_p['emoji']} {old_p['label']} → {new_p['emoji']} **{new_p['label']}**"
+            f"**Priorita:** {PRIORITIES[priorita]['emoji']} {PRIORITIES[priorita]['label']}"
         )
 
-    if not changes:
-        await interaction.response.send_message(
-            "Zadané hodnoty jsou shodné se stávajícím zadáním úkolu.",
-            ephemeral=True,
-        )
-        return
-
-    data["last_display_date"] = now.date().isoformat()
+    data["last_display_date"] = now.strftime("%Y-%m-%d")
     save_tasks()
     await update_message(data["channel_id"], msg_id)
 
-    changes_text = "\n".join(changes)
+    reply_text = (
+        f"✏️ **Úkol upraven:** {get_first_line(data['description'])}\n"
+        + "\n".join(changes)
+    )
+    if len(reply_text) > 2000:
+        reply_text = reply_text[:1999] + "…"
+
     await interaction.response.send_message(
-        f"✏️ **Úkol upraven:** {data['description']}\n{changes_text}",
-        allowed_mentions=discord.AllowedMentions(roles=new_role_ids is not None, users=False),
+        reply_text,
+        allowed_mentions=discord.AllowedMentions.none(),
     )
 
 
 @bot.tree.command(
     name="smazat_ukol",
-    description="Smaže existující úkol ze seznamu i z kanálu",
+    description="Smaže úkol ze seznamu i z kanálu",
 )
-@app_commands.describe(
-    ukol="Vyberte úkol ze seznamu (nebo vložte ID / odkaz na zprávu)",
-)
+@app_commands.describe(ukol="Vyberte úkol ke smazání")
 @app_commands.autocomplete(ukol=all_task_autocomplete)
-async def delete_task(
-    interaction: discord.Interaction,
-    ukol: str,
-):
+async def delete_task(interaction: discord.Interaction, ukol: str):
     match = re.search(r"(\d{17,20})$", ukol.strip())
     if not match:
         await interaction.response.send_message(
-            "Neplatný úkol. Vyberte prosím úkol z nabídky.",
-            ephemeral=True,
+            "Neplatný úkol. Vyberte prosím úkol z nabídky.", ephemeral=True
         )
         return
 
@@ -606,104 +1144,206 @@ async def delete_task(
     data = active_tasks.get(msg_id)
     if not data or data["guild_id"] != interaction.guild_id:
         await interaction.response.send_message(
-            "Tento úkol nebyl nalezen.",
-            ephemeral=True,
+            "Tento úkol nebyl nalezen.", ephemeral=True
         )
         return
 
     del active_tasks[msg_id]
     save_tasks()
 
-    try:
-        channel = bot.get_channel(data["channel_id"]) or await bot.fetch_channel(data["channel_id"])
-        msg = await channel.fetch_message(msg_id)
-        await msg.delete()
-    except (discord.NotFound, discord.Forbidden, discord.HTTPException):
-        pass
+    channel = bot.get_channel(data["channel_id"])
+    if channel:
+        try:
+            msg = await channel.fetch_message(msg_id)
+            await msg.delete()
+        except discord.HTTPException:
+            pass
 
     await interaction.response.send_message(
-        f"🗑️ **Úkol byl smazán:** {data['description']}",
-        allowed_mentions=discord.AllowedMentions.none(),
+        f"🗑️ Úkol **{get_first_line(data['description'])}** byl smazán.",
+        ephemeral=True,
     )
 
 
-async def update_message(channel_id: int, message_id: int):
-    data = active_tasks.get(message_id)
-    if not data:
-        return
-    channel = bot.get_channel(channel_id)
-    if not channel:
-        return
-    try:
-        msg = await channel.fetch_message(message_id)
-        await msg.edit(
-            content=build_task_message(data),
-            allowed_mentions=discord.AllowedMentions(roles=True, users=False),
+@bot.tree.command(
+    name="prehled",
+    description="Zobrazí soukromý přehled otevřených úkolů seřazených podle termínu",
+)
+@app_commands.describe(
+    jen_moje="Zobrazit pouze nesplněné úkoly přiřazené tobě nebo tvým rolím",
+    pocet="Kolik posledních zadaných úkolových zpráv vypsat (výchozí: 10)",
+    vypsat_cele="Vypsat celé zadání úkolu místo jen prvního řádku (výchozí: Ne)",
+)
+async def overview(
+    interaction: discord.Interaction,
+    jen_moje: bool = False,
+    pocet: app_commands.Range[int, 1, 500] = 10,
+    vypsat_cele: bool = False,
+):
+    now = now_prague()
+    user_role_ids = {r.id for r in getattr(interaction.user, "roles", [])}
+    user_id = interaction.user.id
+
+    tasks_list = []
+    for msg_id, data in active_tasks.items():
+        if data["guild_id"] != interaction.guild_id or is_task_closed(data):
+            continue
+        if jen_moje:
+            is_assigned = any(
+                rid in user_role_ids for rid in data.get("role_ids", [])
+            ) or (user_id in data.get("user_ids", []))
+            already_done = user_id in data["statuses"].get("✅", set())
+            if not is_assigned or already_done:
+                continue
+        tasks_list.append((msg_id, data))
+
+    if not tasks_list:
+        msg = (
+            "🎉 Nemáš žádné nedokončené úkoly!"
+            if jen_moje
+            else "📭 Momentálně nejsou zadané žádné aktivní úkoly."
         )
-        now = get_now()
-        if is_task_closed(data) or now < data["deadline"]:
-            try:
-                await msg.remove_reaction("🚨", bot.user)
-            except discord.HTTPException:
-                pass
-    except discord.HTTPException:
-        pass
-
-
-@bot.event
-async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
-    if payload.user_id == bot.user.id or payload.message_id not in active_tasks:
-        return
-    emoji = str(payload.emoji)
-    if emoji not in STATUSES:
+        await interaction.response.send_message(msg, ephemeral=True)
         return
 
-    data = active_tasks[payload.message_id]
-    was_closed = is_task_closed(data)
-    data["statuses"][emoji].add(payload.user_id)
+    total_tasks = len(tasks_list)
 
-    if emoji == "✅":
-        for other_emoji in ("🛠️", "⏳"):
-            data["statuses"][other_emoji].discard(payload.user_id)
-    elif emoji == "🏁" and data.get("closed_at") is None:
-        data["closed_at"] = get_now()
+    tasks_list.sort(key=lambda item: item[0])
+    target_tasks = tasks_list[-pocet:]
+    target_tasks.sort(key=lambda item: item[1]["deadline"])
 
-    save_tasks()
-    await update_message(payload.channel_id, payload.message_id)
+    chunks: list[list[str]] = []
+    current_lines: list[str] = []
+    current_length = 0
 
-    if emoji == "🏁" and not was_closed:
-        channel = bot.get_channel(payload.channel_id)
-        if channel:
-            await channel.send(
-                f"🏁 **Úkol uzavřel/a <@{payload.user_id}>:** {data['description']} — pingy jsou vypnuty pro všechny.",
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
+    for idx, (msg_id, data) in enumerate(target_tasks, start=1):
+        time_emoji, time_text = format_remaining_time(data["deadline"], now)
+        p_emoji = PRIORITIES.get(
+            data.get("priority", "stredni"), PRIORITIES["stredni"]
+        )["emoji"]
+        task_url = f"https://discord.com/channels/{data['guild_id']}/{data['channel_id']}/{msg_id}"
+        mentions = [f"<@&{rid}>" for rid in data.get("role_ids", [])] + [
+            f"<@{uid}>" for uid in data.get("user_ids", [])
+        ]
+        target_mentions = " ".join(mentions) if mentions else "—"
+        done_note = (
+            " *(už máš ✅)*"
+            if (not jen_moje and user_id in data["statuses"].get("✅", set()))
+            else ""
+        )
+
+        desc_lines = [
+            line.strip()
+            for line in data["description"].splitlines()
+            if line.strip()
+        ]
+        first_line = desc_lines[0] if desc_lines else data["description"].strip()
+        rest_lines = desc_lines[1:]
+
+        clean_title, extra_links = extract_title_and_links(first_line)
+        if not vypsat_cele and rest_lines:
+            clean_title = f"{clean_title} …"
+
+        links_line = f"\n   🔗 {' | '.join(extra_links)}" if extra_links else ""
+        body_block = ""
+        if vypsat_cele and rest_lines:
+            quoted_rest = "\n".join(f"   > {line}" for line in rest_lines)
+            body_block = f"\n{quoted_rest}"
+
+        entry = (
+            f"**{idx}.** {time_emoji} **[{clean_title}]({task_url})** {p_emoji}{done_note}"
+            f"{body_block}\n"
+            f"   ⏰ `{data['due_date_str']}` (**{time_text}**) | 👥 {target_mentions}"
+            f"{links_line}"
+        )
+
+        sep_len = 1 if current_lines else 0
+        if current_lines and current_length + sep_len + len(entry) > 3900:
+            chunks.append(current_lines)
+            current_lines = [entry]
+            current_length = len(entry)
+        else:
+            current_lines.append(entry)
+            current_length += sep_len + len(entry)
+
+    if current_lines:
+        chunks.append(current_lines)
+
+    if len(target_tasks) < total_tasks:
+        chunks[-1].append(
+            f"\n*Zobrazeno posledních **{len(target_tasks)}** z celkových {total_tasks} aktivních úkolů.*"
+        )
+
+    base_title = (
+        f"📋 Moje nedokončené úkoly ({total_tasks})"
+        if jen_moje
+        else f"📋 Přehled aktivních úkolů ({total_tasks})"
+    )
+    total_chunks = len(chunks)
+
+    for chunk_idx, chunk_lines in enumerate(chunks):
+        title = (
+            f"{base_title} — část {chunk_idx + 1}/{total_chunks}"
+            if total_chunks > 1
+            else base_title
+        )
+        embed = discord.Embed(
+            title=title,
+            description="\n".join(chunk_lines),
+            color=discord.Color.blurple(),
+        )
+
+        if chunk_idx == 0:
+            await interaction.response.send_message(embed=embed, ephemeral=True)
+        else:
+            await interaction.followup.send(embed=embed, ephemeral=True)
 
 
-@bot.event
-async def on_raw_reaction_remove(payload: discord.RawReactionActionEvent):
-    if payload.user_id == bot.user.id or payload.message_id not in active_tasks:
+# --- Odesílání připomínek (DM + záloha v kanálu) ---
+
+async def notify_remaining_members(
+    guild: discord.Guild,
+    channel: discord.abc.Messageable,
+    msg_id: int,
+    data: dict,
+    members: list[discord.Member],
+    subject: str,
+) -> None:
+    if not members:
         return
-    emoji = str(payload.emoji)
-    if emoji not in STATUSES:
-        return
 
-    data = active_tasks[payload.message_id]
-    data["statuses"][emoji].discard(payload.user_id)
-    if not is_task_closed(data):
-        data["closed_at"] = None
+    jump_url = (
+        f"https://discord.com/channels/{data['guild_id']}/{data['channel_id']}/{msg_id}"
+    )
+    dm_text = (
+        f"{subject}: **{get_first_line(data['description'])}**\n"
+        f"⏰ Termín: **{data['due_date_str']}**\n"
+        f"👉 Otevřít úkol a odkliknout stav: {jump_url}"
+    )
 
-    save_tasks()
-    await update_message(payload.channel_id, payload.message_id)
+    fallback_mentions = []
+    for member in members:
+        try:
+            await member.send(dm_text)
+        except discord.HTTPException:
+            fallback_mentions.append(member.mention)
 
+    if fallback_mentions:
+        await channel.send(
+            f"{subject}: **{get_first_line(data['description'])}** ({data['due_date_str']})\n"
+            f"Stále chybí dokončení od: {' '.join(fallback_mentions)}",
+            allowed_mentions=discord.AllowedMentions(users=True),
+        )
+
+
+# --- Smyčka kontroly deadlinů ---
 
 @tasks.loop(seconds=30)
 async def check_deadlines():
-    now = get_now()
-    if cleanup_old_tasks(now):
-        save_tasks()
-
-    today_str = now.date().isoformat()
+    now = now_prague()
+    dirty = cleanup_old_tasks(now)
+    today_str = now.strftime("%Y-%m-%d")
+    morning_ok = is_morning_window(now)
 
     for msg_id, data in list(active_tasks.items()):
         if is_task_closed(data):
@@ -714,75 +1354,83 @@ async def check_deadlines():
         if not guild or not channel:
             continue
 
+        # Denní aktualizace odpočtu dnů po půlnoci (s pauzou proti rate limitu)
         if data.get("last_display_date") != today_str:
             data["last_display_date"] = today_str
+            dirty = True
             await update_message(data["channel_id"], msg_id)
+            await asyncio.sleep(1.5)
 
         remaining_members = get_remaining_members(guild, data)
-        remaining_time = data["deadline"] - now
 
-        # 1. Advance reminders (14d, 7d, 3d, 24h before deadline)
+        # 1. Předběžné připomínky (14d, 7d, 3d, 1d předem) v ranním okně od REMINDER_HOUR
         due_reminders = [
             (key, label)
-            for key, delta, label in ADVANCE_REMINDERS
-            if key not in data["sent_reminders"] and timedelta(0) < remaining_time <= delta
+            for key, days_before, label in ADVANCE_REMINDERS
+            if key not in data["sent_reminders"]
+            and get_milestone_trigger(data["deadline"], days_before) <= now < data["deadline"]
         ]
         if due_reminders:
             for key, _ in due_reminders:
                 data["sent_reminders"].add(key)
-            save_tasks()
-            if remaining_members:
-                _, latest_label = due_reminders[-1]
-                await notify_remaining_members(
-                    channel,
-                    data["guild_id"],
-                    msg_id,
-                    remaining_members,
-                    f"⏳ **Připomínka ({latest_label}):** {data['description']} (termín: {data['due_date_str']} do 23:59)",
-                )
+            dirty = True
+            _, latest_label = due_reminders[-1]
+            await notify_remaining_members(
+                guild,
+                channel,
+                msg_id,
+                data,
+                remaining_members,
+                f"⏳ **Připomínka ({latest_label})**",
+            )
 
-        # 2. Reminder right at the deadline + switch message to 🚨 overdue mode
-        elif not data["pinged_deadline"] and now >= data["deadline"]:
+        # 2. Okamžité přepnutí karty při vypršení deadlinu (23:59)
+        if now >= data["deadline"] and not data.get("overdue_card_updated", False):
+            data["overdue_card_updated"] = True
+            dirty = True
+            await update_message(data["channel_id"], msg_id)
+            await asyncio.sleep(1.5)
+
+        # 3. Oznámení o vypršení deadlinu až v ranním okně (od REMINDER_HOUR)
+        if now >= data["deadline"] and not data["pinged_deadline"] and morning_ok:
             data["pinged_deadline"] = True
             data["last_overdue_ping"] = now
-            data["last_display_date"] = today_str
-            save_tasks()
-            await update_message(data["channel_id"], msg_id)
-            try:
-                msg = await channel.fetch_message(msg_id)
-                await msg.add_reaction("🚨")
-            except discord.HTTPException:
-                pass
-
+            dirty = True
             if remaining_members:
                 await notify_remaining_members(
+                    guild,
                     channel,
-                    data["guild_id"],
                     msg_id,
+                    data,
                     remaining_members,
-                    f"⏰ **Vypršel deadline úkolu:** {data['description']} ({data['due_date_str']} 23:59)",
+                    "⏰ **Vypršel deadline úkolu**",
                 )
             else:
                 await channel.send(
-                    f"🎉 **Deadline úkolu vypršel a všichni mají hotovo:** {data['description']}"
+                    f"🎉 **Deadline úkolu vypršel a všichni mají hotovo:** {get_first_line(data['description'])}"
                 )
 
-        # 3. Repeated reminder after deadline until everyone clicks ✅ or anyone clicks 🏁
+        # 4. Opakované denní urgence po deadlinu vždy v ranním okně (od REMINDER_HOUR)
         elif (
             data["pinged_deadline"]
             and remaining_members
+            and morning_ok
             and data["last_overdue_ping"] is not None
-            and (now - data["last_overdue_ping"]) >= POST_DEADLINE_INTERVAL
+            and now.date() > data["last_overdue_ping"].date()
         ):
             data["last_overdue_ping"] = now
-            save_tasks()
+            dirty = True
             await notify_remaining_members(
+                guild,
                 channel,
-                data["guild_id"],
                 msg_id,
+                data,
                 remaining_members,
-                f"🚨 **Úkol je po deadlinu ({data['due_date_str']}):** {data['description']}",
+                "🚨 **Úkol je po deadlinu**",
             )
+
+    if dirty:
+        save_tasks()
 
 
 load_tasks()

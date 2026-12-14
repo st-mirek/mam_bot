@@ -109,3 +109,37 @@ C) Spusteni a reseni pripadne chyby opravneni pri instalaci:
 - Pokud jste menili nazvy nebo parametry lomitkovych prikazu (/ukol,
   /upravit_ukol, /smazat_ukol), obnovte okno Discordu zkratkou Ctrl + R,
   aby se nacetla jejich aktualni podoba.
+
+
+-----------------------------------------------------------------------
+navod na pouzivani:
+# 🤖 M&M Úkolový bot – co umí a jak funguje
+
+Bot slouží ke správě úkolů a hlídání deadlinů při přípravě čísla. **Nesahá na vaše role** – stav práce se kliká přes tlačítka pod úkolem a připomínky chodí do soukromých zpráv (DM).
+
+## 🛠️ Lomítkové příkazy
+* `/ukol` – vytvoří novou kartu úkolu. Vyplňuje se `zadani` (může obsahovat i odkazy), datum `do_kdy` ve formátu `DD.MM.RRRR` (termín je vždy do **23:59**), `komu` (libovolná kombinace `@rolí` i konkrétních `@uživatelů`) a volitelná `priorita`.
+* `/upravit_ukol` – upraví libovolný parametr existujícího úkolu (zadání, termín, zaúkolované nebo prioritu). Při posunu data resetuje časovače připomínek a odstraní výstrahu po deadlinu.
+* `/smazat_ukol` – trvale smaže vybraný úkol z databáze i z kanálu.
+* `/prehled` – vypíše **soukromý seznam** aktivních úkolů (vidíte ho jen vy) seřazený podle deadlinu s prokliky přímo na karty. Parametrem `jen_moje` vyfiltrujete jen své úkoly.
+* `/urgovat` – pošle jednorázovou ruční připomínku do DM všem, kteří ještě nemají hotovo (lze přidat i vlastní poznámku).
+
+## 🔔 Automatické připomínky
+* Bot hlídá termíny upozorňuje **14 dní, 7 dní, 3 dny a 24 hodin před deadlinem**, **v čas deadlinu** a poté **každých 24 hodin po deadlinu**. Upozornění vždy příjde v 8:00.
+* Upozornění chodí do **DM s přímým odkazem na kartu úkolu** jen těm zaúkolovaným, kteří ještě neklikli na `✅ Hotovo`.
+* Pokud má někdo zablokované DM ze serveru, bot ho jako zálohu označí `@pingem` přímo v kanálu pod úkolem.
+
+
+## 📋 Karta úkolu a ovládací tlačítka
+* **Priorita a odpočet:** Priorita se značí dílky `▰▱▱` Nízká, `▰▰▱` Střední a `▰▰▰` Vysoká. Barevný semafor (`🟢` nad 24 h, `🟡` dnes / do 24 h, `🔴` po deadlinu) ukazuje zbývající čas v celých dnech. Po vypršení termínu se nadpis změní na výstražné **🚨 PO DEADLINU**.
+* **Tlačítka pro řešitele** (každý může mít aktivní vždy jen jeden stav, opětovným kliknutím se stav zruší):
+  * `✅ Hotovo` – označí úkol za splněný a zastaví vám všechny další připomínky.
+  * `🛠️ Pracuji` – zapíše vás do seznamu rozpracovaných.
+  * `⏳ Nestíhám` – zapíše vás do zpoždění a **automaticky pošle DM zadavateli úkolu**, aby mohl včas posunout termín nebo sehnat záskok.
+* **Tlačítka pro správu úkolu:**
+  * `🔔 Urgovat` – okamžitě pošle DM zbývajícím zaúkolovaným (max. 1× denně).
+  * `🏁 Ukončit` – uzavře celý úkol pro všechny a vypne odpočet i pingy. Po uzavření se změní na `🔓 Znovu otevřít` pro případné obnovení.
+
+## 🚀 Rychlý návod k použití
+* **Pro zaúkolované:** Po zahájení práce klikněte na `🛠️ Pracuji`, po odevzdání na `✅ Hotovo` (tím se odhlásíte z urgencí). Pokud termín nestíháte, klikněte včas na `⏳ Nestíhám`. Přehled všech svých otevřených úkolů kdykoliv zobrazíte příkazem `/prehled jen_moje: True`.
+* **Pro zadavatele:** Úkol zadejte přes `/ukol`, při potřebě posunu data použijte `/upravit_ukol`. Jakmile je vše kompletně hotové, úkol uzavřete tlačítkem `🏁 Ukončit` (uzavřené úkoly se po 30 dnech automaticky promažou).
